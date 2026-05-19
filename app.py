@@ -100,6 +100,7 @@ def solve_laplace(
             max_change = float(np.max(np.abs(updated - potential)))
             potential = updated
         else:
+            effective_omega = 1.0 if method == "Gauss-Seidel" else omega
             for row in range(1, potential.shape[0] - 1):
                 for col in range(1, potential.shape[1] - 1):
                     if fixed_mask[row, col]:
@@ -110,7 +111,7 @@ def solve_laplace(
                         + potential[row, col - 1]
                         + potential[row, col + 1]
                     )
-                    new_value = (1.0 - omega) * potential[row, col] + omega * relaxed_value
+                    new_value = (1.0 - effective_omega) * potential[row, col] + effective_omega * relaxed_value
                     change = abs(new_value - potential[row, col])
                     if change > max_change:
                         max_change = float(change)
@@ -614,6 +615,7 @@ def solve_poisson(
             max_change = float(np.max(np.abs(updated - potential)))
             potential = updated
         else:
+            effective_omega = 1.0 if method == "Gauss-Seidel" else omega
             for row in range(1, potential.shape[0] - 1):
                 for col in range(1, potential.shape[1] - 1):
                     if fixed_mask[row, col]:
@@ -625,7 +627,7 @@ def solve_poisson(
                         + potential[row, col + 1]
                         + source_term[row, col]
                     )
-                    new_value = (1.0 - omega) * potential[row, col] + omega * relaxed_value
+                    new_value = (1.0 - effective_omega) * potential[row, col] + effective_omega * relaxed_value
                     change = abs(new_value - potential[row, col])
                     if change > max_change:
                         max_change = float(change)
@@ -947,6 +949,158 @@ def compute_wire_field_profile(
         field_values.append(np.sum(integrand) * dz)
 
     return distances, np.array(field_values, dtype=float)
+
+
+def compute_loop_axis_exact(z_points: np.ndarray, radius: float, current: float, center_z: float) -> np.ndarray:
+    return current * radius**2 / (2.0 * (radius**2 + (z_points - center_z) ** 2) ** 1.5)
+
+
+def compute_single_loop_field(
+    observation_points: np.ndarray,
+    radius: float,
+    current: float,
+    center_z: float,
+    integration_steps: int,
+) -> np.ndarray:
+    phi = np.linspace(0.0, 2.0 * np.pi, integration_steps, endpoint=False)
+    dphi = 2.0 * np.pi / max(1, integration_steps)
+
+    source_x = radius * np.cos(phi)
+    source_y = radius * np.sin(phi)
+    source_z = np.full_like(source_x, center_z)
+    source_points = np.column_stack((source_x, source_y, source_z))
+    dl = np.column_stack((-radius * np.sin(phi), radius * np.cos(phi), np.zeros_like(phi))) * dphi
+
+    obs = np.atleast_2d(observation_points).astype(float)
+    displacement = obs[:, None, :] - source_points[None, :, :]
+    distance = np.linalg.norm(displacement, axis=2)
+    distance_cubed = np.where(distance > 1e-12, distance**3, np.inf)
+    cross_term = np.cross(dl[None, :, :], displacement, axis=2)
+    return current * np.sum(cross_term / distance_cubed[:, :, None], axis=1)
+
+
+def compute_helmholtz_profiles(
+    radius: float,
+    current: float,
+    separation: float,
+    axis_range: float,
+    integration_steps: int,
+    num_points: int = 181,
+) -> dict[str, np.ndarray | float]:
+    z_points = np.linspace(-axis_range, axis_range, num_points)
+    x_points = np.linspace(-axis_range, axis_range, num_points)
+
+    loop_1_z = -0.5 * separation
+    loop_2_z = 0.5 * separation
+
+    obs_z = np.column_stack((np.zeros_like(z_points), np.zeros_like(z_points), z_points))
+    b_loop_1_axis = compute_single_loop_field(obs_z, radius, current, loop_1_z, integration_steps)
+    b_loop_2_axis = compute_single_loop_field(obs_z, radius, current, loop_2_z, integration_steps)
+    b_axis_vectors = b_loop_1_axis + b_loop_2_axis
+    b_axis_numeric = b_axis_vectors[:, 2]
+
+    b_axis_exact = compute_loop_axis_exact(z_points, radius, current, loop_1_z) + compute_loop_axis_exact(
+        z_points, radius, current, loop_2_z
+    )
+
+    obs_x = np.column_stack((x_points, np.zeros_like(x_points), np.zeros_like(x_points)))
+    b_loop_1_x = compute_single_loop_field(obs_x, radius, current, loop_1_z, integration_steps)
+    b_loop_2_x = compute_single_loop_field(obs_x, radius, current, loop_2_z, integration_steps)
+    b_x_vectors = b_loop_1_x + b_loop_2_x
+    b_x_magnitude = np.linalg.norm(b_x_vectors, axis=1)
+    b_x_z_component = b_x_vectors[:, 2]
+
+    center_idx = int(np.argmin(np.abs(z_points)))
+    center_value = float(abs(b_axis_numeric[center_idx]))
+    if center_value > 1e-12:
+        uniformity = np.abs(b_axis_numeric - b_axis_numeric[center_idx]) / center_value
+    else:
+        uniformity = np.zeros_like(b_axis_numeric)
+
+    relative_axis_error = np.abs(b_axis_numeric - b_axis_exact) / np.maximum(np.abs(b_axis_exact), 1e-12)
+    window_mask = np.abs(z_points) <= 0.5 * radius
+    max_uniformity_center_window = float(np.max(uniformity[window_mask])) if np.any(window_mask) else 0.0
+
+    return {
+        "z_points": z_points,
+        "b_axis_numeric": b_axis_numeric,
+        "b_axis_exact": b_axis_exact,
+        "x_points": x_points,
+        "b_x_magnitude": b_x_magnitude,
+        "b_x_z_component": b_x_z_component,
+        "uniformity": uniformity,
+        "mean_axis_relative_error": float(np.mean(relative_axis_error)),
+        "max_axis_relative_error": float(np.max(relative_axis_error)),
+        "max_uniformity_center_window": max_uniformity_center_window,
+    }
+
+
+def plot_helmholtz_geometry(radius: float, separation: float) -> plt.Figure:
+    figure, axis = plt.subplots(figsize=(6.4, 3.0))
+    loop_1_z = -0.5 * separation
+    loop_2_z = 0.5 * separation
+
+    axis.add_patch(plt.Circle((loop_1_z, 0.0), radius, fill=False, ec="#005f73", lw=2.3))
+    axis.add_patch(plt.Circle((loop_2_z, 0.0), radius, fill=False, ec="#005f73", lw=2.3))
+    axis.axvline(0.0, color="#374151", linestyle="--", linewidth=1.1, alpha=0.8)
+    axis.plot([loop_1_z, loop_2_z], [radius + 0.18 * radius, radius + 0.18 * radius], color="#9b2226", linewidth=1.8)
+    axis.text(0.0, radius + 0.23 * radius, "separation", ha="center", color="#9b2226", fontsize=10, weight="bold")
+    axis.text(loop_1_z - 0.25 * radius, 0.0, "Coil 1", color="#005f73", fontsize=10, weight="bold")
+    axis.text(loop_2_z - 0.25 * radius, 0.0, "Coil 2", color="#005f73", fontsize=10, weight="bold")
+    axis.text(0.04 * radius, 0.08 * radius, "Center", color="#111827", fontsize=10)
+    axis.set_xlim(-1.6 * radius, 1.6 * radius)
+    axis.set_ylim(-1.35 * radius, 1.5 * radius)
+    axis.set_aspect("equal", adjustable="box")
+    axis.set_xlabel("z-axis")
+    axis.set_yticks([])
+    axis.set_title("Helmholtz Coil Geometry (Cross Section)")
+    axis.grid(True, alpha=0.2)
+    figure.tight_layout()
+    return figure
+
+
+def plot_helmholtz_axis_comparison(
+    z_points: np.ndarray,
+    b_axis_numeric: np.ndarray,
+    b_axis_exact: np.ndarray,
+    radius: float,
+) -> plt.Figure:
+    figure, axis = plt.subplots(figsize=(6.4, 3.6))
+    axis.plot(z_points, b_axis_numeric, linewidth=2.2, color="#0a9396", label="Numerical (Biot-Savart)")
+    axis.plot(z_points, b_axis_exact, linewidth=2.0, color="#bb3e03", linestyle="--", label="Exact on-axis")
+    axis.axvspan(-0.5 * radius, 0.5 * radius, color="#e9f5db", alpha=0.55)
+    axis.set_title("Helmholtz Field on z-axis")
+    axis.set_xlabel("z position")
+    axis.set_ylabel("Bz (relative units)")
+    axis.grid(True, alpha=0.3)
+    axis.legend()
+    figure.tight_layout()
+    return figure
+
+
+def plot_helmholtz_x_profile(x_points: np.ndarray, b_x_magnitude: np.ndarray, b_x_z_component: np.ndarray) -> plt.Figure:
+    figure, axis = plt.subplots(figsize=(6.4, 3.6))
+    axis.plot(x_points, b_x_magnitude, linewidth=2.2, color="#005f73", label="|B| on x-axis")
+    axis.plot(x_points, b_x_z_component, linewidth=1.8, color="#9b2226", linestyle="--", label="Bz on x-axis")
+    axis.set_title("Helmholtz Field Along x-axis")
+    axis.set_xlabel("x position")
+    axis.set_ylabel("Field (relative units)")
+    axis.grid(True, alpha=0.3)
+    axis.legend()
+    figure.tight_layout()
+    return figure
+
+
+def plot_helmholtz_uniformity(z_points: np.ndarray, uniformity: np.ndarray, radius: float) -> plt.Figure:
+    figure, axis = plt.subplots(figsize=(6.4, 3.4))
+    axis.plot(z_points, uniformity, linewidth=2.0, color="#3a86ff")
+    axis.axvspan(-0.5 * radius, 0.5 * radius, color="#edf6f9", alpha=0.55)
+    axis.set_title("Relative Uniformity Error |B(z)-B(0)|/|B(0)|")
+    axis.set_xlabel("z position")
+    axis.set_ylabel("Relative deviation")
+    axis.grid(True, alpha=0.3)
+    figure.tight_layout()
+    return figure
 
 
 def plot_wire_geometry(wire_length: float) -> plt.Figure:
@@ -1364,9 +1518,9 @@ def generate_solenoid_tracer_frames(
         y_pos = y_radii * np.sin(phases)
         frames.append(np.column_stack((z_pos, y_pos)))
 
-        # Faster phase advance in the interior axial band, slower on return path outside.
+        # Phase advance tuned for visibly faster circulation in the Streamlit animation.
         inside_band = (np.abs(y_pos) < 0.55 * radius) & (np.abs(z_pos) < 0.5 * solenoid_length)
-        phase_step = np.where(inside_band, 0.17, 0.09)
+        phase_step = np.where(inside_band, 0.34, 0.20)
         phases = (phases + phase_step) % (2.0 * np.pi)
 
     return frames
@@ -1421,9 +1575,30 @@ def plot_solenoid_field_motion(
         alpha=0.95,
         zorder=2,
     )
-    arrow_scale = 0.2 * solenoid_length
-    axis.annotate("", xy=(0.35 * solenoid_length, 0.55 * radius), xytext=(0.35 * solenoid_length - arrow_scale, 0.55 * radius), arrowprops=dict(arrowstyle="->", lw=1.8, color="#80ffdb"))
-    axis.annotate("", xy=(-0.35 * solenoid_length, -0.55 * radius), xytext=(-0.35 * solenoid_length + arrow_scale, -0.55 * radius), arrowprops=dict(arrowstyle="->", lw=1.8, color="#ff4d6d"))
+    # Moving arrows: positions advance with pulse_phase so direction is visible frame-to-frame.
+    span = max(1e-9, solenoid_length)
+    progress = (pulse_phase / (2.0 * np.pi)) % 1.0
+    inside_base = -0.45 * span + progress * 0.90 * span
+    outside_base = 0.45 * span - progress * 0.90 * span
+    inside_len = 0.14 * span
+    outside_len = 0.12 * span
+    for offset in (-0.20 * span, 0.0, 0.20 * span):
+        x_tip_inside = np.clip(inside_base + offset, -0.43 * span, 0.43 * span)
+        axis.annotate(
+            "",
+            xy=(x_tip_inside, 0.55 * radius),
+            xytext=(x_tip_inside - inside_len, 0.55 * radius),
+            arrowprops=dict(arrowstyle="->", lw=2.0, color="#80ffdb"),
+            zorder=6,
+        )
+        x_tip_outside = np.clip(outside_base + offset, -0.43 * span, 0.43 * span)
+        axis.annotate(
+            "",
+            xy=(x_tip_outside - outside_len, -0.55 * radius),
+            xytext=(x_tip_outside, -0.55 * radius),
+            arrowprops=dict(arrowstyle="->", lw=2.0, color="#ff4d6d"),
+            zorder=6,
+        )
     if tracer_trails:
         tail_count = len(tracer_trails)
         for idx, trail in enumerate(tracer_trails):
@@ -1746,12 +1921,103 @@ def show_summary(method_name: str, result: dict[str, np.ndarray | float | int | 
     st.metric(f"{method_name} converged", status)
 
 
+def compute_electrostatic_validation_metrics(
+    potential: np.ndarray,
+    initial_potential: np.ndarray,
+    fixed_mask: np.ndarray,
+    problem_name: str,
+) -> dict[str, float | bool]:
+    boundary_error = float(np.max(np.abs(potential[fixed_mask] - initial_potential[fixed_mask])))
+
+    laplace_residual = (
+        potential[:-2, 1:-1]
+        + potential[2:, 1:-1]
+        + potential[1:-1, :-2]
+        + potential[1:-1, 2:]
+        - 4.0 * potential[1:-1, 1:-1]
+    )
+    free_inner = ~fixed_mask[1:-1, 1:-1]
+    if np.any(free_inner):
+        max_residual = float(np.max(np.abs(laplace_residual[free_inner])))
+        mean_residual = float(np.mean(np.abs(laplace_residual[free_inner])))
+    else:
+        max_residual = 0.0
+        mean_residual = 0.0
+
+    fixed_values = initial_potential[fixed_mask]
+    expected_min = float(np.min(fixed_values))
+    expected_max = float(np.max(fixed_values))
+    potential_min = float(np.min(potential))
+    potential_max = float(np.max(potential))
+    bound_violation = max(0.0, expected_min - potential_min, potential_max - expected_max)
+
+    metrics: dict[str, float | bool] = {
+        "boundary_error": boundary_error,
+        "max_residual": max_residual,
+        "mean_residual": mean_residual,
+        "bound_violation": float(bound_violation),
+        "potential_min": potential_min,
+        "potential_max": potential_max,
+    }
+
+    if problem_name == "Finite capacitor plates":
+        anti_sym_error = float(np.max(np.abs(potential + np.flip(potential, axis=1))))
+        metrics["symmetry_error"] = anti_sym_error
+    else:
+        x_sym_error = float(np.max(np.abs(potential - np.flip(potential, axis=1))))
+        y_sym_error = float(np.max(np.abs(potential - np.flip(potential, axis=0))))
+        metrics["symmetry_error"] = max(x_sym_error, y_sym_error)
+
+    return metrics
+
+
+def render_electrostatic_validation_panel(
+    potential: np.ndarray,
+    initial_potential: np.ndarray,
+    fixed_mask: np.ndarray,
+    problem_name: str,
+    tolerance: float,
+) -> None:
+    metrics = compute_electrostatic_validation_metrics(
+        potential=potential,
+        initial_potential=initial_potential,
+        fixed_mask=fixed_mask,
+        problem_name=problem_name,
+    )
+
+    residual_target = max(5.0 * tolerance, 1e-8)
+    boundary_target = 1e-10
+    bound_target = 1e-6
+    symmetry_target = max(5e-3, 40.0 * tolerance)
+
+    checks = [
+        ("Boundary condition hold", bool(metrics["boundary_error"] <= boundary_target), metrics["boundary_error"], boundary_target),
+        ("Discrete Laplace residual", bool(metrics["max_residual"] <= residual_target), metrics["max_residual"], residual_target),
+        ("Potential range principle", bool(metrics["bound_violation"] <= bound_target), metrics["bound_violation"], bound_target),
+        ("Geometry symmetry", bool(metrics["symmetry_error"] <= symmetry_target), metrics["symmetry_error"], symmetry_target),
+    ]
+
+    st.subheader("Validation panel")
+    col1, col2, col3, col4 = st.columns(4)
+    for col, (name, passed, value, target) in zip((col1, col2, col3, col4), checks):
+        with col:
+            st.metric(name, "PASS" if passed else "CHECK", f"value={value:.2e} | target<={target:.2e}")
+
+    if all(item[1] for item in checks):
+        st.success("Validation checks passed for this run.")
+    else:
+        st.warning(
+            "One or more validation checks need attention. Increase iterations, tighten tolerance, "
+            "or tune omega (for SOR) and rerun."
+        )
+
+
 st.set_page_config(page_title="Potentials and Fields Lab", layout="wide")
 
 st.title("Interactive Potentials and Fields Lab")
 st.write(
     "Explore numerical electrostatics, charge-based field models, "
-    "and magnetic-field calculations for wires and solenoids."
+    "and magnetic-field calculations for wires, Helmholtz coils, and solenoids."
 )
 
 with st.sidebar:
@@ -1762,14 +2028,15 @@ with st.sidebar:
             "Electrostatic Potentials",
             "Fields Near Charges",
             "Magnetic Field from Current",
+            "Helmholtz Coils",
             "Solenoid Field",
         ],
     )
 
     if section_name == "Electrostatic Potentials":
         problem_name = st.selectbox("Physical problem", ["Finite capacitor plates", "Square prism"])
-        method_name = st.selectbox("Numerical method", ["Jacobi", "SOR"])
-        compare_methods = st.checkbox("Compare Jacobi vs SOR", value=True)
+        method_name = st.selectbox("Numerical method", ["Jacobi", "Gauss-Seidel", "SOR"])
+        compare_methods = st.checkbox("Compare methods", value=True)
         grid_size = st.slider("Grid size", min_value=21, max_value=81, value=41, step=2)
         max_iterations = st.slider("Max iterations", min_value=100, max_value=5000, value=1500, step=100)
         tolerance = st.select_slider(
@@ -1802,7 +2069,7 @@ with st.sidebar:
         animation_delay = st.slider("Animation delay (seconds)", min_value=0.05, max_value=0.40, value=0.12, step=0.01)
         run_button = st.button("Run simulation", type="primary")
     elif section_name == "Fields Near Charges":
-        method_name = st.selectbox("Numerical method", ["Jacobi", "SOR"])
+        method_name = st.selectbox("Numerical method", ["Jacobi", "Gauss-Seidel", "SOR"])
         grid_size = st.slider("Grid size", min_value=21, max_value=81, value=41, step=2)
         max_iterations = st.slider("Max iterations", min_value=100, max_value=5000, value=1800, step=100)
         tolerance = st.select_slider(
@@ -1825,6 +2092,13 @@ with st.sidebar:
         animate_wire_steps = st.checkbox("Animate integration buildup", value=False)
         animate_wire_motion = st.checkbox("Animate magnetic field motion", value=False)
         animation_delay = st.slider("Animation delay (seconds)", min_value=0.05, max_value=0.40, value=0.12, step=0.01)
+        run_button = st.button("Run simulation", type="primary")
+    elif section_name == "Helmholtz Coils":
+        radius = st.slider("Coil radius r", min_value=0.2, max_value=3.0, value=1.0, step=0.1)
+        current = st.slider("Current (relative units)", min_value=0.5, max_value=5.0, value=1.0, step=0.5)
+        separation = st.slider("Coil separation", min_value=0.2, max_value=4.0, value=1.0, step=0.1)
+        axis_range = st.slider("Axis range for sampling", min_value=0.5, max_value=5.0, value=2.5, step=0.25)
+        integration_steps = st.slider("Loop integration steps", min_value=80, max_value=2000, value=600, step=40)
         run_button = st.button("Run simulation", type="primary")
     else:
         radius = st.slider("Solenoid radius", min_value=0.2, max_value=2.0, value=0.8, step=0.1)
@@ -1914,6 +2188,14 @@ if section_name == "Electrostatic Potentials" and run_button:
                 "and tracer motion visualizes how a test particle would follow the field direction."
             )
 
+    render_electrostatic_validation_panel(
+        potential=primary_result["potential"],
+        initial_potential=initial_potential,
+        fixed_mask=fixed_mask,
+        problem_name=problem_name,
+        tolerance=tolerance,
+    )
+
     tracer_frames = []
     if animate_field_motion:
         tracer_frames = generate_tracer_paths(
@@ -1982,24 +2264,40 @@ if section_name == "Electrostatic Potentials" and run_button:
             tolerance=tolerance,
             omega=omega,
         )
+        gauss_seidel_result = solve_laplace(
+            initial_potential=initial_potential,
+            fixed_mask=fixed_mask,
+            method="Gauss-Seidel",
+            max_iterations=max_iterations,
+            tolerance=tolerance,
+            omega=omega,
+        )
         histories = {
             "Jacobi": jacobi_result["history"],
+            "Gauss-Seidel": gauss_seidel_result["history"],
             "SOR": sor_result["history"],
         }
 
         st.subheader("Method comparison")
-        stats_col_1, stats_col_2 = st.columns(2)
+        stats_col_1, stats_col_2, stats_col_3 = st.columns(3)
         with stats_col_1:
             show_summary("Jacobi", jacobi_result)
         with stats_col_2:
+            show_summary("Gauss-Seidel", gauss_seidel_result)
+        with stats_col_3:
             show_summary("SOR", sor_result)
 
-        faster_method = "Jacobi" if jacobi_result["iterations"] < sor_result["iterations"] else "SOR"
-        if jacobi_result["iterations"] == sor_result["iterations"]:
-            faster_method = "Both methods needed the same number of iterations"
+        method_iterations = {
+            "Jacobi": int(jacobi_result["iterations"]),
+            "Gauss-Seidel": int(gauss_seidel_result["iterations"]),
+            "SOR": int(sor_result["iterations"]),
+        }
+        min_iterations = min(method_iterations.values())
+        fastest_methods = [name for name, count in method_iterations.items() if count == min_iterations]
+        if len(fastest_methods) == 1:
+            st.info(f"{fastest_methods[0]} converged in fewer iterations")
         else:
-            faster_method = f"{faster_method} converged in fewer iterations"
-        st.info(faster_method)
+            st.info(f"Tie: {', '.join(fastest_methods)} needed the same minimum iterations")
 
     st.subheader("Convergence plot")
     st.pyplot(plot_convergence(histories), clear_figure=True)
@@ -2142,6 +2440,71 @@ elif section_name == "Magnetic Field from Current" and run_button:
         )
 elif section_name == "Magnetic Field from Current":
     st.info("Set the wire parameters in the sidebar and click 'Run simulation' to compute the magnetic field of a finite straight wire.")
+elif section_name == "Helmholtz Coils" and run_button:
+    helmholtz_result = compute_helmholtz_profiles(
+        radius=radius,
+        current=current,
+        separation=separation,
+        axis_range=axis_range,
+        integration_steps=integration_steps,
+    )
+    st.subheader("Helmholtz Coils")
+    geometry_col, axis_col = st.columns(2)
+    with geometry_col:
+        st.pyplot(plot_helmholtz_geometry(radius, separation), clear_figure=True)
+        st.caption(
+            "Two identical circular coils are centered on the z-axis and parallel to the x-y plane. "
+            "The default Helmholtz condition is separation = radius."
+        )
+    with axis_col:
+        st.pyplot(
+            plot_helmholtz_axis_comparison(
+                helmholtz_result["z_points"],
+                helmholtz_result["b_axis_numeric"],
+                helmholtz_result["b_axis_exact"],
+                radius,
+            ),
+            clear_figure=True,
+        )
+        st.caption(
+            "Numerical Biot-Savart integration is compared with the exact on-axis result for each loop and their sum."
+        )
+
+    profile_col, uniform_col = st.columns(2)
+    with profile_col:
+        st.pyplot(
+            plot_helmholtz_x_profile(
+                helmholtz_result["x_points"],
+                helmholtz_result["b_x_magnitude"],
+                helmholtz_result["b_x_z_component"],
+            ),
+            clear_figure=True,
+        )
+    with uniform_col:
+        st.pyplot(
+            plot_helmholtz_uniformity(
+                helmholtz_result["z_points"],
+                helmholtz_result["uniformity"],
+                radius,
+            ),
+            clear_figure=True,
+        )
+
+    metric_col_1, metric_col_2, metric_col_3 = st.columns(3)
+    with metric_col_1:
+        st.metric("Mean on-axis relative error", f"{100.0 * float(helmholtz_result['mean_axis_relative_error']):.3f}%")
+    with metric_col_2:
+        st.metric("Max on-axis relative error", f"{100.0 * float(helmholtz_result['max_axis_relative_error']):.3f}%")
+    with metric_col_3:
+        st.metric(
+            "Max center-window nonuniformity",
+            f"{100.0 * float(helmholtz_result['max_uniformity_center_window']):.3f}%",
+        )
+elif section_name == "Helmholtz Coils":
+    st.info(
+        "Set the coil parameters in the sidebar and click 'Run simulation' to compare numerical and exact "
+        "Helmholtz-coil fields on the z-axis and inspect the x-axis profile."
+    )
 elif section_name == "Solenoid Field" and run_button:
     z_points, field_values = compute_solenoid_axis_field(
         radius=radius,
@@ -2179,15 +2542,17 @@ elif section_name == "Solenoid Field" and run_button:
             display_field_lines = estimate_solenoid_field_line_count(turns, solenoid_length, current)
         else:
             display_field_lines = solenoid_field_lines
-        inside_strength = float(np.clip((turns / max(solenoid_length, 1e-9)) * current / 35.0, 0.0, 1.0))
-        animate_solenoid_fluxwave(
+        tracer_frames = generate_solenoid_tracer_frames(
             solenoid_length=solenoid_length,
             radius=radius,
+            num_particles=max(4, 3 * display_field_lines),
+            num_steps=22,
+        )
+        animate_solenoid_field_motion(
+            solenoid_length=solenoid_length,
+            radius=radius,
+            tracer_frames=tracer_frames,
             frame_delay=animation_delay,
-            num_frames=18,
-            field_line_count=display_field_lines,
-            inside_strength=inside_strength,
-            turns=turns,
         )
         if auto_solenoid_field_lines:
             st.caption(
